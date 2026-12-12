@@ -1,0 +1,13 @@
+{
+  "domain": "amber_usage",
+  "name": "Amber Electric Usage",
+  "codeowners": ["@RichEsq"],
+  "config_flow": true,
+  "dependencies": ["recorder"],
+  "documentation": "https://github.com/RichEsq/ha-amber-usage",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/RichEsq/ha-amber-usage/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

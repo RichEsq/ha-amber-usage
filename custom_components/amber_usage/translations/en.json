@@ -1,0 +1,44 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Amber Electric Usage",
+        "description": "Create an API token at {api_url} and paste it here.",
+        "data": {
+          "api_token": "API token"
+        }
+      },
+      "site": {
+        "title": "Choose a site",
+        "description": "This token can read more than one site. Choose the one to import usage for.",
+        "data": {
+          "site_id": "Site (NMI)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Amber rejected the API token",
+        "description": "Create a new API token at {api_url} and paste it here.",
+        "data": {
+          "api_token": "API token"
+        }
+      }
+    },
+    "error": {
+      "invalid_api_token": "Amber rejected this API token",
+      "no_site": "This token has no open sites",
+      "wrong_site": "This token cannot read the site that is already set up",
+      "cannot_connect": "Could not reach the Amber API"
+    },
+    "abort": {
+      "already_configured": "This site is already set up",
+      "reauth_successful": "The API token was updated"
+    }
+  },
+  "entity": {
+    "sensor": {
+      "latest_data": {
+        "name": "Latest usage data"
+      }
+    }
+  }
+}
