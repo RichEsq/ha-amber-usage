@@ -40,5 +40,24 @@
         "name": "Latest usage data"
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Estimate hours Amber has not published yet",
+        "description": "Amber publishes metered usage about a day late. Choose a local whole-house energy meter and an electricity price sensor to fill the gap with estimates, which are replaced by Amber's figures when they arrive. Leave both empty to turn estimates off.",
+        "data": {
+          "local_energy_entity": "Local whole-house energy sensor",
+          "price_entity": "Electricity price sensor"
+        },
+        "data_description": {
+          "local_energy_entity": "A sensor that counts the energy your home takes from the grid.",
+          "price_entity": "The current price per kWh, for example the Amber Electric general price sensor."
+        }
+      }
+    },
+    "error": {
+      "both_or_neither": "Choose both sensors, or leave both empty"
+    }
   }
 }

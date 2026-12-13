@@ -18,6 +18,7 @@ from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticMeanType
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
+    async_import_statistics,
     statistics_during_period,
 )
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
@@ -25,7 +26,13 @@ from homeassistant.const import CONF_API_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 
-from custom_components.amber_usage.const import CONF_NMI, CONF_SITE_ID, DOMAIN
+from custom_components.amber_usage.const import (
+    CONF_LOCAL_ENERGY,
+    CONF_NMI,
+    CONF_PRICE,
+    CONF_SITE_ID,
+    DOMAIN,
+)
 from custom_components.amber_usage.coordinator import statistic_ids
 
 from .conftest import SITE, SITE_ID, make_intervals
@@ -45,7 +52,12 @@ async def auto_setup(recorder_mock, enable_custom_integrations, hass: HomeAssist
     await hass.config.async_set_time_zone("Australia/Sydney")
 
 
-def mock_usage(aioclient_mock: AiohttpClientMocker, requests: list, **kwargs) -> None:
+def mock_usage(
+    aioclient_mock: AiohttpClientMocker,
+    requests: list,
+    published: date = PUBLISHED,
+    **kwargs,
+) -> None:
     """Answer usage requests with generated intervals for the dates asked for."""
 
     async def respond(method, url, data):
@@ -53,18 +65,19 @@ def mock_usage(aioclient_mock: AiohttpClientMocker, requests: list, **kwargs) ->
         end = date.fromisoformat(url.query["endDate"])
         requests.append((start, end))
         return AiohttpClientMockResponse(
-            method, url, json=make_intervals(start, end, not_after=PUBLISHED, **kwargs)
+            method, url, json=make_intervals(start, end, not_after=published, **kwargs)
         )
 
     aioclient_mock.clear_requests()
     aioclient_mock.get(USAGE_URL, side_effect=respond)
 
 
-def entry() -> MockConfigEntry:
+def entry(options: dict | None = None) -> MockConfigEntry:
     return MockConfigEntry(
         domain=DOMAIN,
         unique_id=SITE_ID,
         data={CONF_API_TOKEN: "psk_test", CONF_SITE_ID: SITE_ID, CONF_NMI: SITE["nmi"]},
+        options=options or {},
     )
 
 
@@ -256,3 +269,185 @@ async def test_api_outage_retries_setup(
     config_entry.add_to_hass(hass)
     assert not await hass.config_entries.async_setup(config_entry.entry_id)
     assert config_entry.state is ConfigEntryState.SETUP_RETRY
+
+
+METER = "sensor.house_energy"
+PRICE = "sensor.price"
+ESTIMATES = {CONF_LOCAL_ENERGY: METER, CONF_PRICE: PRICE}
+SENSOR = "sensor.amber_usage_4100000000_latest_usage_data"
+# Amber's data ends here on the first run: the end of NEM day 12 December.
+METERED_END = datetime(2026, 12, 12, 14, tzinfo=timezone.utc)
+
+
+async def add_local_meter(
+    hass: HomeAssistant,
+    until: datetime,
+    *,
+    kwh: float = 2.0,
+    price: float = 25.0,
+    unit: str = "c/kWh",
+) -> None:
+    """Give Home Assistant a local meter and a price sensor with hourly statistics."""
+    start = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    hours = int((until - start) / timedelta(hours=1))
+    async_import_statistics(
+        hass,
+        {
+            "mean_type": StatisticMeanType.NONE,
+            "has_sum": True,
+            "name": None,
+            "source": "recorder",
+            "statistic_id": METER,
+            "unit_class": "energy",
+            "unit_of_measurement": "kWh",
+        },
+        [
+            {"start": start + timedelta(hours=h), "state": kwh * (h + 1), "sum": kwh * (h + 1)}
+            for h in range(hours)
+        ],
+    )
+    async_import_statistics(
+        hass,
+        {
+            "mean_type": StatisticMeanType.ARITHMETIC,
+            "has_sum": False,
+            "name": None,
+            "source": "recorder",
+            "statistic_id": PRICE,
+            "unit_class": None,
+            "unit_of_measurement": unit,
+        },
+        [
+            {"start": start + timedelta(hours=h), "mean": price, "min": price, "max": price}
+            for h in range(hours)
+        ],
+    )
+    hass.states.async_set(PRICE, str(price), {"unit_of_measurement": unit})
+    await async_wait_recording_done(hass)
+
+
+async def test_unpublished_hours_are_estimated_then_replaced(
+    recorder_mock, hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    freezer.move_to(NOW)
+    await add_local_meter(hass, NOW)
+    requests: list = []
+    mock_usage(aioclient_mock, requests)
+    config_entry = entry(ESTIMATES)
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    energy = await stored(hass, ENERGY_ID)
+    cost = await stored(hass, COST_ID)
+    metered = (PUBLISHED - requests[0][0]).days + 1
+    # 14:00 on the 12th up to, not including, the hour in progress at 02:00.
+    estimated = 12
+    assert len(energy) == len(cost) == metered * 24 + estimated
+    assert energy[metered * 24 - 1]["sum"] == pytest.approx(metered * 24.0)
+    # The local meter read 2 kWh an hour at 25 c/kWh.
+    assert energy[-1]["state"] == pytest.approx(2.0)
+    assert cost[-1]["state"] == pytest.approx(0.50)
+    assert energy[-1]["sum"] == pytest.approx(metered * 24.0 + estimated * 2.0)
+    assert cost[-1]["sum"] == pytest.approx(metered * 24 * 0.20 + estimated * 0.50)
+
+    state = hass.states.get(SENSOR)
+    assert state.state == METERED_END.isoformat()
+    assert state.attributes["estimated_to"] == "2026-12-13T02:00:00+00:00"
+
+    # A day later Amber publishes the 13th. The estimates for that day are
+    # replaced by the metered 1 kWh an hour, and new estimates follow them.
+    later = NOW + timedelta(days=1)
+    freezer.move_to(later)
+    await add_local_meter(hass, later)
+    requests.clear()
+    mock_usage(aioclient_mock, requests, published=date(2026, 12, 13))
+    await config_entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+
+    # Re-read from three days before the last metered hour, not the last estimate.
+    assert requests[0][0] == date(2026, 12, 10)
+    energy = await stored(hass, ENERGY_ID)
+    cost = await stored(hass, COST_ID)
+    metered += 1
+    assert len(energy) == metered * 24 + estimated
+    assert energy[metered * 24 - 1]["state"] == pytest.approx(1.0)
+    assert energy[metered * 24 - 1]["sum"] == pytest.approx(metered * 24.0)
+    assert cost[metered * 24 - 1]["sum"] == pytest.approx(metered * 24 * 0.20)
+    assert energy[-1]["sum"] == pytest.approx(metered * 24.0 + estimated * 2.0)
+    assert hass.states.get(SENSOR).state == (METERED_END + timedelta(days=1)).isoformat()
+
+
+async def test_no_estimates_without_local_meter_statistics(
+    recorder_mock, hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    freezer.move_to(NOW)
+    requests: list = []
+    mock_usage(aioclient_mock, requests)
+    config_entry = entry(ESTIMATES)
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    energy = await stored(hass, ENERGY_ID)
+    assert len(energy) == ((PUBLISHED - requests[0][0]).days + 1) * 24
+    assert hass.states.get(SENSOR).attributes["estimated_to"] is None
+
+
+async def test_estimates_left_behind_stay_continuous_when_turned_off(
+    recorder_mock, hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    freezer.move_to(NOW)
+    await add_local_meter(hass, NOW)
+    requests: list = []
+    mock_usage(aioclient_mock, requests)
+    config_entry = entry(ESTIMATES)
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    before = await stored(hass, ENERGY_ID)
+
+    # Turn estimates off, then have Amber revise the last three days upwards.
+    hass.config_entries.async_update_entry(config_entry, options={})
+    await hass.async_block_till_done()
+    requests.clear()
+    mock_usage(aioclient_mock, requests, kwh=1.0, cents=20.0)
+    await config_entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    after = await stored(hass, ENERGY_ID)
+
+    assert len(after) == len(before)
+    # The 12 estimated hours keep their values and follow on from the new total.
+    assert after[-1]["state"] == pytest.approx(2.0)
+    assert after[-1]["sum"] - after[-13]["sum"] == pytest.approx(24.0)
+    assert after[-13]["sum"] == pytest.approx(before[-13]["sum"] + 3 * 24 * 1.0)
+
+
+async def test_options_flow(
+    recorder_mock, hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    freezer.move_to(NOW)
+    aioclient_mock.get(USAGE_URL, json=[])
+    config_entry = entry()
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    result = await hass.config_entries.options.async_init(config_entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_LOCAL_ENERGY: METER}
+    )
+    assert result["errors"] == {"base": "both_or_neither"}
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_LOCAL_ENERGY: METER, CONF_PRICE: PRICE}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert config_entry.options == ESTIMATES
+    assert config_entry.state is ConfigEntryState.LOADED
+
+    result = await hass.config_entries.options.async_init(config_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+    await hass.async_block_till_done()
+    assert config_entry.options == {}

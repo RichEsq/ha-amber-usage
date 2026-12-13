@@ -1,8 +1,9 @@
-"""Sensor showing how recent the imported Amber usage data is."""
+"""Sensor showing how recent the metered usage data from Amber is."""
 
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
@@ -25,7 +26,7 @@ async def async_setup_entry(
 
 
 class LatestDataSensor(CoordinatorEntity[AmberUsageCoordinator], SensorEntity):
-    """The end of the most recent hour of metered usage that has been imported."""
+    """The end of the most recent hour of metered usage received from Amber."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "latest_data"
@@ -45,5 +46,11 @@ class LatestDataSensor(CoordinatorEntity[AmberUsageCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> datetime | None:
-        """Return when the imported data ends."""
+        """Return when the metered data from Amber ends."""
         return self.coordinator.data.latest_data
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return when the estimates that follow the metered data end."""
+        estimated_to = self.coordinator.data.estimated_to
+        return {"estimated_to": estimated_to.isoformat() if estimated_to else None}

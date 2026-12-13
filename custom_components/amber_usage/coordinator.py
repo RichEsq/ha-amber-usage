@@ -19,10 +19,15 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_API_TOKEN, UnitOfEnergy
+from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
+    CONF_API_TOKEN,
+    UnitOfEnergy,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter
@@ -31,14 +36,24 @@ from .api import AmberApiClient, AmberApiError, AmberAuthError
 from .const import (
     BACKFILL_DAYS,
     CHUNK_DAYS,
+    CONF_LOCAL_ENERGY,
     CONF_NMI,
+    CONF_PRICE,
     CONF_SITE_ID,
     DOMAIN,
     LOGGER,
+    MAX_ESTIMATE_HOURS,
     REFRESH_DAYS,
-    UPDATE_INTERVAL,
 )
-from .usage import CHANNELS, StatRow, aggregate_hourly, running_sums
+from .usage import (
+    CHANNELS,
+    HourTotal,
+    StatRow,
+    aggregate_hourly,
+    estimate_hours,
+    price_factor,
+    running_sums,
+)
 
 type AmberUsageConfigEntry = ConfigEntry[AmberUsageCoordinator]
 
@@ -47,6 +62,10 @@ CHANNEL_NAMES = {
     "controlled_load": "controlled load",
     "feed_in": "feed-in",
 }
+# The channel a local whole-house meter stands in for.
+ESTIMATED_CHANNEL = "general"
+STORAGE_VERSION = 1
+HOUR = timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -54,7 +73,10 @@ class UsageSummary:
     """What the last update found."""
 
     latest_data: datetime | None
-    """End of the most recent complete hour of metered data stored."""
+    """End of the most recent hour of metered data from Amber."""
+
+    estimated_to: datetime | None
+    """End of the most recent hour filled in with an estimate, if any."""
 
 
 def statistic_ids(site_id: str, channel: str) -> tuple[str, str]:
@@ -67,37 +89,51 @@ def statistic_ids(site_id: str, channel: str) -> tuple[str, str]:
 
 
 class AmberUsageCoordinator(DataUpdateCoordinator[UsageSummary]):
-    """Periodically import Amber's metered usage into statistics."""
+    """Import Amber's metered usage into statistics.
+
+    Refreshes are requested once an hour by the integration's setup; there is
+    no polling interval of its own.
+    """
 
     config_entry: AmberUsageConfigEntry
 
     def __init__(self, hass: HomeAssistant, entry: AmberUsageConfigEntry) -> None:
         """Initialise the coordinator."""
-        super().__init__(
-            hass,
-            LOGGER,
-            config_entry=entry,
-            name=DOMAIN,
-            update_interval=UPDATE_INTERVAL,
-        )
+        super().__init__(hass, LOGGER, config_entry=entry, name=DOMAIN)
         self.site_id: str = entry.data[CONF_SITE_ID]
         self.nmi: str = entry.data.get(CONF_NMI) or self.site_id
         self.api = AmberApiClient(
             async_get_clientsession(hass), entry.data[CONF_API_TOKEN]
         )
+        self._local_energy: str | None = entry.options.get(CONF_LOCAL_ENERGY)
+        self._price: str | None = entry.options.get(CONF_PRICE)
+        # Remembers, per channel, the last hour that came from Amber. Hours
+        # stored after it are estimates that still need replacing.
+        self._store: Store[dict[str, float]] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
+        )
+        self._last_metered: dict[str, float] | None = None
 
     async def _async_update_data(self) -> UsageSummary:
-        today = dt_util.now().date()
         recorder = get_instance(self.hass)
+        if self._last_metered is None:
+            self._last_metered = await self._store.async_load() or {}
+            if not self._last_metered:
+                # First run of this version: everything stored so far is metered.
+                self._last_metered = await recorder.async_add_executor_job(
+                    self._stored_starts
+                )
 
-        last_start = await recorder.async_add_executor_job(self._last_stored_start)
-        if last_start is None:
-            start_date = today - timedelta(days=BACKFILL_DAYS)
-        else:
+        today = dt_util.now().date()
+        earliest = today - timedelta(days=BACKFILL_DAYS)
+        if self._last_metered:
+            newest = dt_util.utc_from_timestamp(max(self._last_metered.values()))
             start_date = max(
-                dt_util.as_local(last_start).date() - timedelta(days=REFRESH_DAYS),
-                today - timedelta(days=BACKFILL_DAYS),
+                dt_util.as_local(newest).date() - timedelta(days=REFRESH_DAYS),
+                earliest,
             )
+        else:
+            start_date = earliest
 
         try:
             intervals = await self._async_fetch(start_date, today)
@@ -106,22 +142,59 @@ class AmberUsageCoordinator(DataUpdateCoordinator[UsageSummary]):
         except AmberApiError as err:
             raise UpdateFailed(str(err)) from err
 
-        latest = last_start + timedelta(hours=1) if last_start else None
-        for channel, hours in aggregate_hourly(intervals).items():
+        metered = aggregate_hourly(intervals)
+        for channel, hours in metered.items():
+            self._last_metered[channel] = max(
+                hours[-1].start.timestamp(), self._last_metered.get(channel, 0.0)
+            )
+
+        # Hours after the last metered one: estimated from the local meter when
+        # one is configured, otherwise whatever is already stored there, so the
+        # running totals stay continuous in either case.
+        tails: dict[str, list[HourTotal]] = {}
+        estimated_to: datetime | None = None
+        for channel, last in self._last_metered.items():
+            after = dt_util.utc_from_timestamp(last) + HOUR
+            if channel == ESTIMATED_CHANNEL and self._local_energy and self._price:
+                tail = await recorder.async_add_executor_job(self._estimate, after)
+                if tail:
+                    estimated_to = tail[-1].start + HOUR
+            else:
+                tail = []
+            if not tail:
+                tail = await recorder.async_add_executor_job(
+                    self._stored_after, channel, after
+                )
+            if tail:
+                tails[channel] = tail
+
+        for channel in sorted(set(metered) | set(tails)):
+            hours = metered.get(channel, []) + tails.get(channel, [])
             energy_id, cost_id = statistic_ids(self.site_id, channel)
-            first = hours[0].start
             base_kwh, base_cost = await recorder.async_add_executor_job(
-                self._baselines, energy_id, cost_id, first
+                self._baselines, energy_id, cost_id, hours[0].start
             )
             energy_rows, cost_rows = running_sums(hours, base_kwh, base_cost)
-            self._store(channel, energy_id, cost_id, energy_rows, cost_rows)
+            self._store_rows(channel, energy_id, cost_id, energy_rows, cost_rows)
             LOGGER.debug(
-                "Stored %s hours of %s usage from %s", len(hours), channel, first
+                "Stored %s metered and %s later hours of %s usage from %s",
+                len(metered.get(channel, [])),
+                len(tails.get(channel, [])),
+                channel,
+                hours[0].start,
             )
-            if channel == "general":
-                latest = hours[-1].start + timedelta(hours=1)
 
-        return UsageSummary(latest_data=latest)
+        await self._store.async_save(self._last_metered)
+
+        last_general = self._last_metered.get(ESTIMATED_CHANNEL)
+        return UsageSummary(
+            latest_data=(
+                dt_util.utc_from_timestamp(last_general) + HOUR
+                if last_general is not None
+                else None
+            ),
+            estimated_to=estimated_to,
+        )
 
     async def _async_fetch(self, start: date, end: date) -> list[dict[str, Any]]:
         """Read usage for a date range, a few days per request."""
@@ -135,15 +208,63 @@ class AmberUsageCoordinator(DataUpdateCoordinator[UsageSummary]):
             chunk_start = chunk_end + timedelta(days=1)
         return intervals
 
-    def _last_stored_start(self) -> datetime | None:
-        """Return the start of the newest stored hour on any channel."""
-        newest: float | None = None
+    def _stored_starts(self) -> dict[str, float]:
+        """Return the start of the newest stored hour of each channel."""
+        starts: dict[str, float] = {}
         for channel in CHANNELS.values():
             energy_id, _ = statistic_ids(self.site_id, channel)
             last = get_last_statistics(self.hass, 1, energy_id, False, set())
-            if last and (newest is None or last[energy_id][0]["start"] > newest):
-                newest = last[energy_id][0]["start"]
-        return dt_util.utc_from_timestamp(newest) if newest is not None else None
+            if last:
+                starts[channel] = last[energy_id][0]["start"]
+        return starts
+
+    def _estimate(self, after: datetime) -> list[HourTotal]:
+        """Estimate the complete hours from one hour up to now from the local meter."""
+        assert self._local_energy and self._price
+        end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        start = max(after, end - MAX_ESTIMATE_HOURS * HOUR)
+        if start >= end:
+            return []
+        rows = statistics_during_period(
+            self.hass,
+            start - HOUR,
+            end,
+            {self._local_energy, self._price},
+            "hour",
+            {"energy": UnitOfEnergy.KILO_WATT_HOUR},
+            {"change", "mean"},
+        )
+        state = self.hass.states.get(self._price)
+        factor = price_factor(
+            state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if state else None
+        )
+        energy = {
+            dt_util.utc_from_timestamp(row["start"]): row.get("change")
+            for row in rows.get(self._local_energy, [])
+        }
+        prices = {
+            dt_util.utc_from_timestamp(row["start"]): (
+                row["mean"] * factor if row.get("mean") is not None else None
+            )
+            for row in rows.get(self._price, [])
+        }
+        return estimate_hours(energy, prices, start, end)
+
+    def _stored_after(self, channel: str, after: datetime) -> list[HourTotal]:
+        """Return the hours already stored from a given hour onwards."""
+        energy_id, cost_id = statistic_ids(self.site_id, channel)
+        rows = statistics_during_period(
+            self.hass, after, None, {energy_id, cost_id}, "hour", None, {"state"}
+        )
+        costs = {row["start"]: row.get("state") for row in rows.get(cost_id, [])}
+        return [
+            HourTotal(
+                dt_util.utc_from_timestamp(row["start"]),
+                row.get("state") or 0.0,
+                costs.get(row["start"]) or 0.0,
+            )
+            for row in rows.get(energy_id, [])
+        ]
 
     def _baselines(
         self, energy_id: str, cost_id: str, first: datetime
@@ -157,13 +278,7 @@ class AmberUsageCoordinator(DataUpdateCoordinator[UsageSummary]):
     def _sum_before(self, statistic_id: str, first: datetime) -> float:
         """Return the sum of the newest row that starts before the given hour."""
         rows = statistics_during_period(
-            self.hass,
-            first - timedelta(hours=1),
-            first,
-            {statistic_id},
-            "hour",
-            None,
-            {"sum"},
+            self.hass, first - HOUR, first, {statistic_id}, "hour", None, {"sum"}
         ).get(statistic_id)
         if rows:
             return rows[-1].get("sum") or 0.0
@@ -174,7 +289,7 @@ class AmberUsageCoordinator(DataUpdateCoordinator[UsageSummary]):
             return last[statistic_id][0].get("sum") or 0.0
         return 0.0
 
-    def _store(
+    def _store_rows(
         self,
         channel: str,
         energy_id: str,

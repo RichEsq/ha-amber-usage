@@ -109,3 +109,51 @@ def running_sums(
         energy.append(StatRow(hour.start, hour.kwh, kwh_sum))
         cost.append(StatRow(hour.start, hour.cost, cost_sum))
     return energy, cost
+
+
+def price_factor(unit: str | None) -> float:
+    """Return what to multiply a price sensor's value by to get currency per kWh.
+
+    Understands prices per Wh, kWh or MWh, and prices quoted in cents
+    ("c/kWh", "¢/kWh"). Anything else is taken to be currency per kWh.
+    """
+    if not unit or "/" not in unit:
+        return 1.0
+    money, _, energy = unit.partition("/")
+    factor = {"wh": 1000.0, "kwh": 1.0, "mwh": 0.001}.get(energy.strip().lower(), 1.0)
+    if money.strip().lower() in ("c", "¢", "cent", "cents"):
+        factor /= 100
+    return factor
+
+
+def estimate_hours(
+    energy: dict[datetime, float | None],
+    prices: dict[datetime, float | None],
+    start: datetime,
+    end: datetime,
+) -> list[HourTotal]:
+    """Estimate usage and cost for the hours from start up to, not including, end.
+
+    energy holds the kWh a local meter recorded in each hour and prices the
+    average price (currency per kWh) in each hour. An hour with no price uses
+    the most recent earlier price. The estimate stops at the first hour the
+    local meter has no reading for, so there are never holes in it.
+    """
+    hours: list[HourTotal] = []
+    price: float | None = None
+    for earlier in sorted(p for p in prices if p < start):
+        if prices[earlier] is not None:
+            price = prices[earlier]
+    hour = start
+    while hour < end:
+        kwh = energy.get(hour)
+        if kwh is None:
+            break
+        if prices.get(hour) is not None:
+            price = prices[hour]
+        if price is None:
+            break
+        kwh = max(kwh, 0.0)
+        hours.append(HourTotal(hour, kwh, kwh * price))
+        hour += timedelta(hours=1)
+    return hours

@@ -7,10 +7,18 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_API_TOKEN
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -21,7 +29,14 @@ from homeassistant.helpers.selector import (
 )
 
 from .api import AmberApiClient, AmberApiError, AmberAuthError
-from .const import API_TOKEN_URL, CONF_NMI, CONF_SITE_ID, DOMAIN
+from .const import (
+    API_TOKEN_URL,
+    CONF_LOCAL_ENERGY,
+    CONF_NMI,
+    CONF_PRICE,
+    CONF_SITE_ID,
+    DOMAIN,
+)
 
 TOKEN_SCHEMA = vol.Schema(
     {
@@ -41,6 +56,12 @@ class AmberUsageConfigFlow(ConfigFlow, domain=DOMAIN):
         """Initialise the flow."""
         self._token: str | None = None
         self._sites: list[dict[str, Any]] = []
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> AmberUsageOptionsFlow:
+        """Return the options flow."""
+        return AmberUsageOptionsFlow()
 
     async def _async_sites(self, token: str, errors: dict[str, str]) -> list[dict[str, Any]]:
         """Return the open sites for a token, recording why if there are none."""
@@ -146,5 +167,42 @@ class AmberUsageConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm",
             data_schema=TOKEN_SCHEMA,
             description_placeholders={"api_url": API_TOKEN_URL},
+            errors=errors,
+        )
+
+
+class AmberUsageOptionsFlow(OptionsFlow):
+    """Choose a local meter and price sensor for estimating unpublished hours."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the two sensors; leaving both empty turns estimates off."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            chosen = {
+                key: user_input[key]
+                for key in (CONF_LOCAL_ENERGY, CONF_PRICE)
+                if user_input.get(key)
+            }
+            if len(chosen) == 1:
+                errors["base"] = "both_or_neither"
+            else:
+                return self.async_create_entry(data=chosen)
+
+        current = user_input if user_input is not None else self.config_entry.options
+        schema = vol.Schema(
+            {
+                vol.Optional(CONF_LOCAL_ENERGY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor", device_class="energy")
+                ),
+                vol.Optional(CONF_PRICE): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+            }
+        )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(schema, current),
             errors=errors,
         )

@@ -6,7 +6,13 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-from custom_components.amber_usage.usage import HourTotal, aggregate_hourly, running_sums
+from custom_components.amber_usage.usage import (
+    HourTotal,
+    aggregate_hourly,
+    estimate_hours,
+    price_factor,
+    running_sums,
+)
 
 from .conftest import make_intervals
 
@@ -71,3 +77,31 @@ def test_running_sums_continue_from_baseline() -> None:
     assert [row.sum for row in energy] == pytest.approx([101.5, 103.0, 104.5])
     assert [row.sum for row in cost] == pytest.approx([20.3, 20.6, 20.9])
     assert energy[0].state == pytest.approx(1.5)
+
+
+def test_price_factor() -> None:
+    assert price_factor("$/kWh") == 1.0
+    assert price_factor("AUD/kWh") == 1.0
+    assert price_factor("c/kWh") == pytest.approx(0.01)
+    assert price_factor("¢/kWh") == pytest.approx(0.01)
+    assert price_factor("EUR/MWh") == pytest.approx(0.001)
+    assert price_factor("EUR/Wh") == pytest.approx(1000.0)
+    assert price_factor(None) == 1.0
+
+
+def test_estimate_uses_meter_and_price() -> None:
+    t = [datetime(2026, 12, 1, h, tzinfo=timezone.utc) for h in range(6)]
+    energy = {t[1]: 1.0, t[2]: 2.0, t[3]: -0.1, t[4]: None, t[5]: 3.0}
+    prices = {t[0]: 0.30, t[1]: 0.40, t[2]: None, t[3]: 0.10}
+    hours = estimate_hours(energy, prices, t[1], t[5])
+    # Stops at the first hour the meter has no reading for.
+    assert [h.start for h in hours] == t[1:4]
+    assert [h.kwh for h in hours] == pytest.approx([1.0, 2.0, 0.0])
+    # The hour with no price carries the previous one forward.
+    assert [h.cost for h in hours] == pytest.approx([0.40, 0.80, 0.0])
+
+
+def test_estimate_falls_back_to_an_earlier_price() -> None:
+    t = [datetime(2026, 12, 1, h, tzinfo=timezone.utc) for h in range(3)]
+    assert estimate_hours({t[1]: 2.0}, {t[0]: 0.25}, t[1], t[2])[0].cost == pytest.approx(0.5)
+    assert estimate_hours({t[1]: 2.0}, {}, t[1], t[2]) == []
